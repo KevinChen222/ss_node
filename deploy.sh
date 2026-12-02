@@ -246,13 +246,13 @@ show_help() {
     cat <<EOF
 用法: $(basename "$0") [选项]
 
-部署 Emby 反向代理，或将 HTTPS 域名转发到 VPS 本机的 HTTP 服务。
+部署 Emby / Navidrome 音乐服反向代理，或将 HTTPS 域名转发到 VPS 本机的 HTTP 服务。
 不带参数运行时进入管理菜单，可添加、查看、修改或删除反代链路。
 
 部署选项:
   -y, --you-domain <URL>       用户访问的反代 URL
                                例如: https://emby.example.com:443
-  -r, --r-domain <URL>         Emby 主源站或本机服务 URL
+  -r, --r-domain <URL>         Emby 主源站、Navidrome 音乐服或本机服务 URL
                                例如: https://v1.uhdnow.com:443
   -s, --stream-domain <URL>    推流/CDN 源站 URL，可重复使用多次
                                例如: -s https://v1-vod1.example.com:443 \\
@@ -267,6 +267,7 @@ show_help() {
       --no-proxy-redirect      不改写未显式配置的普通重定向
       --no-upstream-tls-verify 不校验 HTTPS 源站证书（仅用于自签名源站）
       --local-service          本机服务模式；-r 必须是 127.0.0.0/8 或 [::1]
+      --navidrome              Navidrome 音乐服模式；支持本机回环或远端源站，优化音频流/Seek/SSE
       --frontend-mode <模式>   direct（Nginx 直监听）或 haproxy（自动安装并与 Reality 共享 443）
       --sni-router             等同于 --frontend-mode haproxy
       --version                显示脚本版本
@@ -862,6 +863,29 @@ is_loopback_address() {
     is_valid_ipv4 "$address" && [[ ${address%%.*} == 127 ]]
 }
 
+normalize_proxy_mode() {
+    case ${1:-} in
+        local|navidrome) printf '%s\n' "$1" ;;
+        *) printf 'emby\n' ;;
+    esac
+}
+
+proxy_mode_label() {
+    case ${1:-emby} in
+        local) printf '本机服务\n' ;;
+        navidrome) printf 'Navidrome 音乐服\n' ;;
+        *) printf 'Emby\n' ;;
+    esac
+}
+
+proxy_mode_short_label() {
+    case ${1:-emby} in
+        local) printf '本机\n' ;;
+        navidrome) printf 'Navidrome\n' ;;
+        *) printf 'Emby\n' ;;
+    esac
+}
+
 validate_local_service_upstream() {
     [[ $proxy_mode == local ]] || return 0
     if ! is_loopback_address "$r_domain"; then
@@ -871,6 +895,14 @@ validate_local_service_upstream() {
     fi
     if ((${#stream_origins[@]})); then
         log_error '本机服务模式不能配置 Emby 推流/CDN 源站。'
+        return 1
+    fi
+}
+
+validate_navidrome_upstream() {
+    [[ $proxy_mode == navidrome ]] || return 0
+    if ((${#stream_origins[@]})); then
+        log_error 'Navidrome 音乐服模式不能配置 Emby 推流/CDN 源站。'
         return 1
     fi
 }
@@ -968,7 +1000,7 @@ discover_managed_links() {
         frontend=$(sed -n 's/^# nginxproxy-frontend: //p' "$conf" | head -n 1)
         main=$(sed -n 's/^# nginxproxy-main: //p' "$conf" | head -n 1)
         mode=$(sed -n 's/^# nginxproxy-mode: //p' "$conf" | head -n 1)
-        [[ $mode == local ]] || mode=emby
+        mode=$(normalize_proxy_mode "$mode")
 
         # Compatibility with configurations generated before link metadata was
         # introduced. The upstream base path cannot always be recovered from
@@ -988,7 +1020,7 @@ discover_managed_links() {
             fi
         fi
         if [[ -z $main ]]; then
-            main=$(awk -F "'" '/^[[:space:]]*set \$(emby_main_upstream|local_service_upstream) / {print $2; exit}' "$conf")
+            main=$(awk -F "'" '/^[[:space:]]*set \$(emby_main_upstream|local_service_upstream|navidrome_upstream) / {print $2; exit}' "$conf")
         fi
         if [[ $link_version == 1 ]]; then
             streams=$(sed -n 's/^# nginxproxy-stream: //p' "$conf")
@@ -1018,9 +1050,9 @@ show_managed_links() {
 
     for i in "${!managed_link_configs[@]}"; do
         printf '  [%d] [%s] %s -> %s\n' "$((i + 1))" \
-            "$([[ ${managed_link_modes[$i]} == local ]] && echo '本机' || echo 'Emby')" \
+            "$(proxy_mode_short_label "${managed_link_modes[$i]}")" \
             "${managed_link_frontends[$i]}" "${managed_link_mains[$i]}"
-        if [[ ${managed_link_modes[$i]} == local ]]; then
+        if [[ ${managed_link_modes[$i]} != emby ]]; then
             continue
         fi
         stream_index=0
@@ -1137,7 +1169,7 @@ decode_transfer_payload() {
             all(.links[];
                 (.source_frontend | type == "string") and
                 (.main | type == "string") and
-                ((.mode // "emby") == "emby" or (.mode // "emby") == "local") and
+                ((.mode // "emby") == "emby" or (.mode // "emby") == "local" or (.mode // "emby") == "navidrome") and
                 (.streams | type == "array") and
                 all(.streams[]; type == "string") and
                 (.no_proxy_redirect | type == "boolean") and
@@ -1172,6 +1204,11 @@ validate_transfer_payload_urls() {
             fi
             if [[ $(jq -r --argjson i "$i" '.links[$i].streams | length' <<<"$payload") != 0 ]]; then
                 log_error "导入数据第 $((i + 1)) 条本机服务链路包含不允许的推流源站。"
+                return 1
+            fi
+        elif [[ $mode == navidrome ]]; then
+            if [[ $(jq -r --argjson i "$i" '.links[$i].streams | length' <<<"$payload") != 0 ]]; then
+                log_error "导入数据第 $((i + 1)) 条 Navidrome 链路包含不允许的推流源站。"
                 return 1
             fi
         fi
@@ -1225,7 +1262,7 @@ import_links_from_base64() {
         proxy_kind=$(jq -r --argjson i "$i" '.links[$i].mode // "emby"' <<<"$payload" | tr -d '\r')
         streams_json=$(jq -c --argjson i "$i" '.links[$i].streams' <<<"$payload")
         echo
-        echo -e "${BLUE}[$((i + 1))/$count] 来源链路 [$([[ $proxy_kind == local ]] && echo '本机' || echo 'Emby')]: ${source_frontend} -> ${main}${NC}"
+        echo -e "${BLUE}[$((i + 1))/$count] 来源链路 [$(proxy_mode_short_label "$proxy_kind")]: ${source_frontend} -> ${main}${NC}"
         while IFS= read -r stream; do
             echo "    推流: $stream"
         done < <(jq -r '.[]' <<<"$streams_json" | tr -d '\r')
@@ -1314,6 +1351,7 @@ import_links_from_base64() {
         echo -e "${BLUE}========== 导入 $((i + 1))/${#import_frontends[@]}: ${progress_label} ==========${NC}"
         local -a deploy_command=(bash "$runner" -y "${import_frontends[$i]}" -r "${import_mains[$i]}" --frontend-mode "${import_modes[$i]}")
         [[ ${import_proxy_kinds[$i]} == local ]] && deploy_command+=(--local-service)
+        [[ ${import_proxy_kinds[$i]} == navidrome ]] && deploy_command+=(--navidrome)
         while IFS= read -r stream; do
             deploy_command+=(-s "$stream")
         done < <(jq -r '.[]' <<<"${import_streams[$i]}" | tr -d '\r')
@@ -1413,7 +1451,7 @@ load_managed_link_for_edit() {
     reset_proxy_inputs
     process_url_input "$frontend" you || return 1
     proxy_mode=$(sed -n 's/^# nginxproxy-mode: //p' "$conf" | head -n 1)
-    [[ $proxy_mode == local ]] || proxy_mode=emby
+    proxy_mode=$(normalize_proxy_mode "$proxy_mode")
     emby_web_access=allow
     if grep -Fq '# nginxproxy-web-guard-begin' "$conf"; then emby_web_access=deny; fi
 
@@ -1459,6 +1497,17 @@ prompt_replacement_upstreams() {
                 return 0
             fi
             log_warn 'URL 无效；必须使用 http(s)://127.x.x.x:端口 或 http(s)://[::1]:端口。'
+        done
+    fi
+    if [[ $proxy_mode == navidrome ]]; then
+        echo "当前 Navidrome 源站: $current_main"
+        while true; do
+            read -r -p '请输入新的 Navidrome 服务 URL（例如 http://127.0.0.1:4533 或 https://music.example.com）: ' input_r
+            if process_url_input "$input_r" r && validate_navidrome_upstream; then
+                r_domain_full=$input_r
+                return 0
+            fi
+            log_warn 'Navidrome 源站 URL 无效，请输入以 http:// 或 https:// 开头的完整地址。'
         done
     fi
     echo "当前 Emby 主站: $current_main"
@@ -1520,7 +1569,7 @@ manage_existing_link() {
             ;;
         3|4)
             if [[ ${managed_link_modes[$index]} != emby ]]; then
-                log_warn '此设置只适用于 Emby 反代，不修改本机服务反代。'
+                log_warn '此设置只适用于 Emby 反代，不修改本机服务或 Navidrome 反代。'
                 return 0
             fi
             local web_action=deny
@@ -1537,7 +1586,7 @@ manage_existing_link() {
 
 parse_arguments() {
     local temp
-    temp=$(getopt -o y:r:s:m:R:dD:hY --long you-domain:,r-domain:,stream-domain:,cert-domain:,resolver:,parse-cert-domain,dns:,cf-token:,cf-account-id:,gh-proxy:,remove:,yes,no-proxy-redirect,no-upstream-tls-verify,local-service,frontend-mode:,sni-router,install-command,fix-http2,certificates,version,help -n "$(basename "$0")" -- "$@") || exit 1
+    temp=$(getopt -o y:r:s:m:R:dD:hY --long you-domain:,r-domain:,stream-domain:,cert-domain:,resolver:,parse-cert-domain,dns:,cf-token:,cf-account-id:,gh-proxy:,remove:,yes,no-proxy-redirect,no-upstream-tls-verify,local-service,navidrome,frontend-mode:,sni-router,install-command,fix-http2,certificates,version,help -n "$(basename "$0")" -- "$@") || exit 1
     eval set -- "$temp"
 
     while true; do
@@ -1556,7 +1605,22 @@ parse_arguments() {
             -Y|--yes) force_yes=yes; shift ;;
             --no-proxy-redirect) no_proxy_redirect=yes; shift ;;
             --no-upstream-tls-verify) upstream_tls_verify=no; shift ;;
-            --local-service) proxy_mode=local; shift ;;
+            --local-service)
+                if [[ $proxy_mode == navidrome ]]; then
+                    log_error '--local-service 与 --navidrome 不能同时使用。'
+                    exit 1
+                fi
+                proxy_mode=local
+                shift
+                ;;
+            --navidrome)
+                if [[ $proxy_mode == local ]]; then
+                    log_error '--local-service 与 --navidrome 不能同时使用。'
+                    exit 1
+                fi
+                proxy_mode=navidrome
+                shift
+                ;;
             --frontend-mode) frontend_mode=${2,,}; frontend_mode_explicit=yes; shift 2 ;;
             --sni-router) frontend_mode=haproxy; frontend_mode_explicit=yes; shift ;;
             --install-command) install_command_only=yes; shift ;;
@@ -1602,22 +1666,31 @@ prompt_interactive_mode() {
         if [[ $proxy_mode == local ]]; then
             echo -e "\n${BLUE}--- 交互模式: 配置本机服务反向代理 ---${NC}"
             echo '建议每个服务使用独立子域名和根路径 /；子路径是否可用仍取决于应用自身。'
+        elif [[ $proxy_mode == navidrome ]]; then
+            echo -e "\n${BLUE}--- 交互模式: 配置 Navidrome 音乐服反向代理 ---${NC}"
+            echo '支持本机回环（如 http://127.0.0.1:4533）或远端源站；若使用子路径，建议同步设置 Navidrome ND_BASEURL。'
         else
             echo -e "\n${BLUE}--- 交互模式: 配置 Emby 反向代理 ---${NC}"
         fi
         local input_you input_r
         while [[ -z $you_domain ]]; do
-            read -r -p "请输入要访问的地址（例如 https://emby.example.com:443）: " input_you || return 1
+            if [[ $proxy_mode == navidrome ]]; then
+                read -r -p "请输入要访问的地址（例如 https://music.example.com:443）: " input_you || return 1
+            else
+                read -r -p "请输入要访问的地址（例如 https://emby.example.com:443）: " input_you || return 1
+            fi
             process_url_input "$input_you" you || continue
         done
         while [[ -z $r_domain ]]; do
             if [[ $proxy_mode == local ]]; then
                 read -r -p "请输入本机服务 URL（例如 http://127.0.0.1:3000）: " input_r || return 1
+            elif [[ $proxy_mode == navidrome ]]; then
+                read -r -p "请输入 Navidrome 服务 URL（例如 http://127.0.0.1:4533 或 https://music.example.com）: " input_r || return 1
             else
                 read -r -p "请输入要反代的 Emby 主地址（登录/API 地址）: " input_r || return 1
             fi
             process_url_input "$input_r" r || continue
-            if ! validate_local_service_upstream; then r_domain=''; fi
+            if ! validate_local_service_upstream || ! validate_navidrome_upstream; then r_domain=''; fi
         done
     fi
 
@@ -1716,10 +1789,13 @@ display_summary() {
 
     echo -e "\n${BLUE}Nginx 反代配置摘要${NC}"
     echo '──────────────────────────────────────────────'
-    echo "反代类型: $([[ $proxy_mode == local ]] && echo '本机服务' || echo 'Emby')"
+    echo "反代类型: $(proxy_mode_label "$proxy_mode")"
     echo -e "前端访问: ${GREEN}${front_proto}://${you_domain}:${you_frontend_port}${you_domain_path}${NC}"
     if [[ $proxy_mode == local ]]; then
         echo -e "本机服务: ${YELLOW}${upstream_proto}://${r_domain}:${r_frontend_port}${r_domain_path}${NC}"
+    elif [[ $proxy_mode == navidrome ]]; then
+        echo -e "Navidrome 源站: ${YELLOW}${upstream_proto}://${r_domain}:${r_frontend_port}${r_domain_path}${NC}"
+        echo '优化模式: 音频流 / Range Seek / SSE 实时推送'
     else
         echo -e "Emby 主站: ${YELLOW}${upstream_proto}://${r_domain}:${r_frontend_port}${r_domain_path}${NC}"
         if [[ $emby_web_access == deny ]]; then
@@ -2482,6 +2558,8 @@ EOF
         echo '# Generated by deploy-stream-domains.sh'
         if [[ $proxy_mode == local ]]; then
             echo '# Loopback local-service upstream managed by nginxproxy.'
+        elif [[ $proxy_mode == navidrome ]]; then
+            echo '# Navidrome music server reverse proxy managed by nginxproxy.'
         else
             echo '# Main upstream and fixed streaming upstreams are explicitly listed.'
         fi
@@ -2596,6 +2674,88 @@ EOF
         stage_file_install "$tmp_conf" "$conf_path"
         rm -f "$tmp_conf"
         log_success "本机服务配置文件已生成: $conf_path"
+        return 0
+    fi
+
+    if [[ $proxy_mode == navidrome ]]; then
+        local navidrome_is_loopback=no
+        is_loopback_address "$r_domain" && navidrome_is_loopback=yes
+        {
+            echo '    # Navidrome music server reverse proxy (audio streaming, seek, SSE).'
+            if [[ $front_path != / ]]; then
+                echo "    location = \"${front_exact}\" {"
+                echo "        return 308 \"${front_exact}/\$is_args\$args\";"
+                echo '    }'
+                echo
+            fi
+            echo "    location \"${front_path}\" {"
+            echo "        set \$navidrome_upstream '${main_upstream}';"
+            if [[ $front_path != / ]]; then
+                echo "        rewrite ^${front_path_regex}(.*)\$ \"${main_base_path}/\$1\" break;"
+            elif [[ -n $main_base_path ]]; then
+                echo "        rewrite ^/(.*)\$ \"${main_base_path}/\$1\" break;"
+            fi
+            echo '        proxy_pass $navidrome_upstream;'
+            if [[ $navidrome_is_loopback == yes ]]; then
+                echo '        proxy_set_header Host $host;'
+            else
+                echo '        proxy_set_header Host $proxy_host;'
+                if [[ $main_proto == https ]] && ! is_ip_address "$r_domain"; then
+                    echo "        proxy_ssl_name '${r_domain}';"
+                fi
+            fi
+            if [[ $front_path != / ]]; then
+                echo "        proxy_set_header X-Forwarded-Prefix '${front_exact}';"
+            fi
+        } >> "$tmp_conf"
+        if [[ $navidrome_is_loopback == yes ]]; then
+            append_common_proxy_headers "$tmp_conf" local
+        else
+            append_common_proxy_headers "$tmp_conf" navidrome
+        fi
+        cat >> "$tmp_conf" <<'EOF'
+        # Optimized for audio streaming, byte-range seek, WebSocket and SSE (/api/events).
+        proxy_set_header Range $http_range;
+        proxy_set_header If-Range $http_if_range;
+        proxy_force_ranges on;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_max_temp_file_size 0;
+        proxy_cache off;
+        add_header X-Accel-Buffering no;
+EOF
+        if [[ $no_proxy_redirect != yes ]]; then
+            local navidrome_origin="${main_proto}://${r_domain}:${r_frontend_port}${main_base_path}"
+            local navidrome_origin_no_port=$navidrome_origin
+            local default_navidrome_port
+            default_navidrome_port=$(get_default_port "$main_proto")
+            if [[ $r_frontend_port == "$default_navidrome_port" ]]; then
+                navidrome_origin_no_port="${main_proto}://${r_domain}${main_base_path}"
+            fi
+            {
+                printf "        proxy_redirect '%s/' '\$scheme://\$emby_public_host:\$emby_public_port%s/';\n" "$navidrome_origin" "${front_path%/}"
+                if [[ $navidrome_origin_no_port != "$navidrome_origin" ]]; then
+                    printf "        proxy_redirect '%s/' '\$scheme://\$emby_public_host:\$emby_public_port%s/';\n" "$navidrome_origin_no_port" "${front_path%/}"
+                fi
+                if [[ $front_path != / ]]; then
+                    if [[ -n $main_base_path ]]; then
+                        printf "        proxy_redirect '%s/' '%s';\n" "$main_base_path" "$front_path"
+                    else
+                        printf "        proxy_redirect '%s' '%s';\n" "$front_path" "$front_path"
+                        printf "        proxy_redirect '/' '%s';\n" "$front_path"
+                    fi
+                fi
+            } >> "$tmp_conf"
+        fi
+        {
+            echo '    }'
+            echo '}'
+        } >> "$tmp_conf"
+
+        backup_file "$conf_path"
+        stage_file_install "$tmp_conf" "$conf_path"
+        rm -f "$tmp_conf"
+        log_success "Navidrome 音乐服配置文件已生成: $conf_path"
         return 0
     fi
 
@@ -2928,6 +3088,7 @@ run_proxy_deployment_locked() {
         exit 1
     fi
     validate_local_service_upstream || exit 1
+    validate_navidrome_upstream || exit 1
     display_summary
     install_dependencies
     validate_nginx_features
@@ -2997,12 +3158,13 @@ main_menu() {
         echo
         echo -e "    ${GREEN}[1]${NC} 添加 Emby 反代"
         echo -e "    ${GREEN}[2]${NC} 添加本机服务反代"
+        echo -e "    ${GREEN}[3]${NC} 添加 Navidrome 音乐服反代"
         echo
-        echo -e "    ${GREEN}[3]${NC} 查看现有反代链路"
-        echo -e "    ${GREEN}[4]${NC} 更改或删除反代链路"
+        echo -e "    ${GREEN}[4]${NC} 查看现有反代链路"
+        echo -e "    ${GREEN}[5]${NC} 更改或删除反代链路"
         echo
-        echo -e "    ${GREEN}[5]${NC} 检查并更新脚本"
-        echo -e "    ${RED}[6]${NC} 卸载反代管理脚本"
+        echo -e "    ${GREEN}[6]${NC} 检查并更新脚本"
+        echo -e "    ${RED}[7]${NC} 卸载反代管理脚本"
         echo
         if [[ ${PROXYALL_MANAGED:-0} == 1 ]]; then
             echo -e "    ${YELLOW}[0]${NC} 返回 proxyall 主菜单"
@@ -3010,7 +3172,7 @@ main_menu() {
             echo -e "    ${YELLOW}[0]${NC} 退出"
         fi
         echo
-        if ! read -r -p '  请输入选项 [0-6]: ' choice; then
+        if ! read -r -p '  请输入选项 [0-7]: ' choice; then
             echo
             return 0
         fi
@@ -3039,18 +3201,29 @@ main_menu() {
                 return 0
                 ;;
             3)
+                reset_proxy_inputs
+                proxy_mode=navidrome
+                frontend_mode_explicit=no
+                run_proxy_deployment
+                pause_for_menu
+                if [[ -x $QUICK_COMMAND_PATH ]]; then
+                    exec "$QUICK_COMMAND_PATH"
+                fi
+                return 0
+                ;;
+            4)
                 link_transfer_menu
                 pause_for_menu
                 ;;
-            4)
+            5)
                 manage_existing_link
                 pause_for_menu
                 ;;
-            5)
+            6)
                 update_script || true
                 pause_for_menu
                 ;;
-            6)
+            7)
                 if uninstall_quick_command; then
                     return 0
                 fi
